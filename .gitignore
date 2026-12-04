@@ -4,3 +4,15 @@ dataset/
 *.db
 __pycache__/
 .env
+claims_db.py
+farmer_checks.py
+scoring.py
+duplicates.py
+weather.py
+ai_model.py
+severity.py
+seed_users.py
+test_clip.py
+collect_*.py
+clean_images.py
+backfill_hashes.py
