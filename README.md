@@ -4,7 +4,7 @@
 
 HarvestProof helps farmers prove crop damage and helps officers verify it quickly. A farmer submits photos of the damaged field. The system checks the photos with AI, looks for reused photos, cross-checks the claim against real rainfall data, and combines the checks into one **Evidence Confidence Score (0 to 100)**. Officers review the least trustworthy claims first.
 
-> HarvestProof supports claims with evidence. It does not process payments, and every final decision is taken by a human officer.
+> HarvestProof supports claims with evidence..
 
 ## The problem
 
