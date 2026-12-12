@@ -3,6 +3,7 @@ import streamlit as st
 from database import init_db, register_user, login_user
 import farmer
 import officer
+import insurer
 
 st.set_page_config(page_title="HarvestProof", page_icon="🌾", layout="wide")
 
@@ -60,7 +61,7 @@ def show_app():
         officer.show(user)
     elif user["role"] == "insurer":
         st.title("Insurer Dashboard")
-        st.info("Coming later.")
+        insurer.show(user)
 
 
 if st.session_state.user is None:

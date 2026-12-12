@@ -16,3 +16,9 @@ test_clip.py
 collect_*.py
 clean_images.py
 backfill_hashes.py
+preview.jpg
+eval_paddy_results.csv
+dataset/eval/**/*.jpg
+dataset/eval/**/*.jpeg
+dataset/eval/**/*.png
+dataset/eval/**/*.webp

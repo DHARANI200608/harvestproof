@@ -53,7 +53,7 @@ def claims_table(claims):
         agree = photos_agree(photos)
         dups = find_claim_duplicates(c["id"])
         conf = c.get("ai_confidence")
-        result = compute_score(c, photos, len(dups))
+        result = compute_score(c, photos, len(dups), c.get("weather_status"))
         rows.append({
             "Claim ID": c["id"],
             "Farmer": c["farmer_name"],
@@ -63,6 +63,7 @@ def claims_table(claims):
             "AI confidence %": round(conf * 100) if conf else None,
             "Photos agree": "-" if agree is None else ("Yes" if agree else "No"),
             "Duplicate photos": len(dups),
+            "Weather": c.get("weather_status") or "-",
             "Evidence score": result["score"] if result else None,
             "Trust level": result["level"] if result else "-",
             "AI check": ai_flag(c, photos),
@@ -98,7 +99,7 @@ def show_score(result):
             "Out of": "-" if maximum is None else str(maximum),
         })
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    st.caption("Score version 2 uses the AI checks and a duplicate photo penalty. Weather and nearby-claim checks will be added.")
+    st.caption("Score version 3 uses the AI checks, a duplicate photo penalty and a weather mismatch penalty. Nearby-claim checks will be added.")
 
 
 def show_duplicates(dups):
@@ -121,6 +122,22 @@ def show_duplicates(dups):
     st.caption("A match can also be an honest resubmission by the same farmer. The officer decides.")
 
 
+def show_weather(claim):
+    st.markdown("#### Weather check")
+    status = claim.get("weather_status")
+    note = claim.get("weather_note")
+    if not status:
+        st.info("No weather check was saved for this claim.")
+        return
+    if status == "Supports":
+        st.success(note or status)
+    elif status == "Contradicts":
+        st.warning((note or "") + " Check this claim carefully.")
+    else:
+        st.info(note or status)
+    st.caption("Event date: " + (claim.get("event_date") or "-") + ". Weather data by Open-Meteo.com")
+
+
 def claim_detail(claim, officer):
     st.subheader(f"Claim #{claim['id']} details")
     photos = get_photos(claim["id"])
@@ -133,7 +150,8 @@ def claim_detail(claim, officer):
     col4.metric("Area (acres)", claim["area_acres"])
     st.markdown("**Farmer's note:** " + (claim["description"] or "-"))
 
-    show_score(compute_score(claim, photos, len(dups)))
+    show_score(compute_score(claim, photos, len(dups), claim.get("weather_status")))
+    show_weather(claim)
     show_duplicates(dups)
 
     st.markdown("#### AI check")

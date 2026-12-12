@@ -11,10 +11,16 @@ from database import (
     get_farmer_claims,
     save_ai_result,
     save_weather_result,
-    get_hashed_photos,
 )
-from duplicates import dhash, hamming, MAX_DISTANCE
+from duplicates import dhash
 from weather import check_weather
+from farmer_checks import (
+    PHOTO_LABELS,
+    run_ai,
+    find_duplicates,
+    show_ai_result,
+    show_weather,
+)
 
 UPLOAD_DIR = "uploads"
 
@@ -24,97 +30,6 @@ TEST_MODE = True
 
 CROPS = ["Paddy", "Banana", "Sugarcane", "Cotton", "Maize", "Other"]
 DAMAGE_TYPES = ["Flood", "Drought", "Pest"]
-PHOTO_LABELS = [
-    "North-East corner",
-    "North-West corner",
-    "South-East corner",
-    "South-West corner",
-    "Close-up of damage",
-]
-
-
-def run_ai(images):
-    """Runs the AI on all photos. Returns best label, confidence, severity, average scores, per-photo results."""
-    # imported here so the login page stays fast
-    from ai_model import predict_damage
-    from severity import estimate_severity
-
-    totals = {}
-    severities = []
-    per_photo = []
-    for img in images:
-        label, conf, scores = predict_damage(img)
-        per_photo.append((label, conf))
-        for name, value in scores.items():
-            totals[name] = totals.get(name, 0.0) + value
-        severities.append(estimate_severity(img))
-
-    count = len(images)
-    average = {name: value / count for name, value in totals.items()}
-    best = max(average, key=average.get)
-    severity = round(sum(severities) / count, 1)
-    return best, average[best], severity, average, per_photo
-
-
-def find_duplicates(claim_id, hashes):
-    """Compares the new fingerprints with photos from other claims."""
-    others = get_hashed_photos(claim_id)
-    found = []
-    for i, new_hash in enumerate(hashes):
-        for other in others:
-            if hamming(new_hash, other["photo_hash"]) <= MAX_DISTANCE:
-                found.append((PHOTO_LABELS[i], other["claim_id"], other["label"]))
-                break
-    return found
-
-
-def show_ai_result(claimed, label, confidence, severity, average, per_photo, duplicates):
-    st.subheader("AI result")
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Farmer claimed", claimed)
-    col2.metric("AI detected", label.capitalize())
-    col3.metric("Confidence", f"{confidence * 100:.0f}%")
-    col4.metric("Non-green area", f"{severity:.0f}%")
-
-    if claimed.lower() == label:
-        st.success("The AI agrees with the claimed damage type.")
-    else:
-        st.warning("The AI sees something different from the claim. The officer will review it.")
-
-    # do the 5 photos agree with each other?
-    kinds = set(p[0] for p in per_photo)
-    if len(kinds) > 1:
-        st.warning("The 5 photos do not agree with each other. The officer will check them.")
-
-    if duplicates:
-        st.error(
-            f"{len(duplicates)} of your photos match photos in earlier claims. "
-            "The officer will check this."
-        )
-
-    rows = []
-    for photo_name, (p_label, p_conf) in zip(PHOTO_LABELS, per_photo):
-        rows.append({
-            "Photo": photo_name,
-            "AI says": p_label,
-            "Confidence %": round(p_conf * 100),
-        })
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-
-    st.caption("Non-green area is a rough indicator of damage extent. A better severity method comes later.")
-
-
-def show_weather(weather):
-    st.subheader("Weather check")
-    status = weather["status"]
-    if status == "Supports":
-        st.success(weather["message"])
-    elif status == "Contradicts":
-        st.warning(weather["message"] + " The officer will review it.")
-    else:
-        st.info(weather["message"])
-    st.caption("Weather data by Open-Meteo.com")
 
 
 def new_claim_tab(user):
@@ -151,47 +66,94 @@ def new_claim_tab(user):
         else:
             photos[label] = st.camera_input(label, key=f"cam_{i}")
 
-    if st.button("Submit claim"):
-        # all 5 photos are required
-        missing = [label for label, p in photos.items() if p is None]
-        if missing:
-            st.error("Please add all 5 photos. Missing: " + ", ".join(missing))
-            return
-        if village.strip() == "":
-            st.error("Please enter the village name.")
-            return
+    if not st.button("Submit claim"):
+        return
 
-        # read all images first
-        images = [Image.open(photos[label]).convert("RGB") for label in PHOTO_LABELS]
-        hashes = [dhash(img) for img in images]
+    # all 5 photos are required
+    missing = [label for label, p in photos.items() if p is None]
+    if missing:
+        st.error("Please add all 5 photos. Missing: " + ", ".join(missing))
+        return
+    if village.strip() == "":
+        st.error("Please enter the village name.")
+        return
 
-        # run the AI first, so each photo gets its own result
-        ai = None
-        ai_error = None
-        try:
-            with st.spinner("Running AI check (the first time can take a minute)..."):
-                ai = run_ai(images)
-        except Exception as e:
-            ai_error = str(e)
+    images = [Image.open(photos[label]).convert("RGB") for label in PHOTO_LABELS]
+    hashes = [dhash(img) for img in images]
 
-        claim_id = create_claim(
-            user["id"], crop, damage, area, lat, lon, village.strip(), description,
-            event_date.isoformat(),
-        )
+    # run the AI first, so each photo gets its own result
+    ai = None
+    ai_error = None
+    try:
+        with st.spinner("Running AI check (the first time can take a minute)..."):
+            ai = run_ai(images)
+    except Exception as e:
+        ai_error = str(e)
 
-        folder = os.path.join(UPLOAD_DIR, f"claim_{claim_id}")
-        os.makedirs(folder, exist_ok=True)
+    claim_id = create_claim(
+        user["id"], crop, damage, area, lat, lon, village.strip(), description,
+        event_date.isoformat(),
+    )
 
-        for i, label in enumerate(PHOTO_LABELS):
-            path = os.path.join(folder, f"photo_{i + 1}.jpg")
-            images[i].save(path, "JPEG")
-            taken_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if ai:
-                photo_label, photo_conf = ai[4][i]
-            else:
-                photo_label, photo_conf = None, None
-            add_photo(claim_id, path, label, taken_at, photo_label, photo_conf, hashes[i])
+    folder = os.path.join(UPLOAD_DIR, f"claim_{claim_id}")
+    os.makedirs(folder, exist_ok=True)
 
-        duplicates = find_duplicates(claim_id, hashes)
+    for i, label in enumerate(PHOTO_LABELS):
+        path = os.path.join(folder, f"photo_{i + 1}.jpg")
+        images[i].save(path, "JPEG")
+        taken_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        photo_label, photo_conf = ai[4][i] if ai else (None, None)
+        add_photo(claim_id, path, label, taken_at, photo_label, photo_conf, hashes[i])
 
-        # compare the
+    duplicates = find_duplicates(claim_id, hashes)
+
+    # compare the claim with real rainfall at the field location
+    with st.spinner("Checking the weather..."):
+        weather = check_weather(damage, lat, lon, event_date)
+    save_weather_result(claim_id, weather["status"], weather["message"])
+
+    st.success(f"Claim #{claim_id} submitted successfully.")
+
+    if ai:
+        best, confidence, severity, average, per_photo = ai
+        save_ai_result(claim_id, best, confidence, severity)
+        show_ai_result(damage, best, confidence, severity, average, per_photo, duplicates)
+    else:
+        st.error(f"AI check failed: {ai_error}")
+
+    show_weather(weather)
+
+
+def my_claims_tab(user):
+    st.subheader("My claims")
+    rows = get_farmer_claims(user["id"])
+
+    if len(rows) == 0:
+        st.info("You have not submitted any claims yet.")
+        return
+
+    df = pd.DataFrame([dict(r) for r in rows])
+    df["ai_confidence"] = pd.to_numeric(df["ai_confidence"], errors="coerce") * 100
+    df["ai_confidence"] = df["ai_confidence"].round(0)
+    df["event_date"] = df["event_date"].fillna("-")
+    df["weather_status"] = df["weather_status"].fillna("-")
+    df = df[[
+        "id", "crop", "claimed_damage", "ai_damage", "ai_confidence",
+        "severity", "event_date", "weather_status", "village", "area_acres",
+        "status", "created_at",
+    ]]
+    df.columns = [
+        "Claim ID", "Crop", "Claimed", "AI detected", "AI confidence %",
+        "Non-green %", "Damage date", "Weather", "Village", "Acres",
+        "Status", "Submitted on",
+    ]
+    st.dataframe(df, width="stretch", hide_index=True)
+
+
+def show(user):
+    st.title("Farmer Dashboard")
+    tab1, tab2 = st.tabs(["New Claim", "My Claims"])
+    with tab1:
+        new_claim_tab(user)
+    with tab2:
+        my_claims_tab(user)
