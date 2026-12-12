@@ -1,4 +1,4 @@
-﻿import os
+import os
 import sqlite3
 import hashlib
 
@@ -79,6 +79,8 @@ def init_db():
         c.execute("ALTER TABLE claims ADD COLUMN weather_status TEXT")
     if "weather_note" not in claim_cols:
         c.execute("ALTER TABLE claims ADD COLUMN weather_note TEXT")
+    if "report_status" not in claim_cols:
+        c.execute("ALTER TABLE claims ADD COLUMN report_status TEXT")
 
     c.execute("PRAGMA table_info(photos)")
     photo_cols = [row["name"] for row in c.fetchall()]
@@ -215,3 +217,11 @@ def get_hashed_photos(exclude_claim_id):
     rows = [dict(r) for r in c.fetchall()]
     conn.close()
     return rows
+
+
+def save_report_status(claim_id, status):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("UPDATE claims SET report_status = ? WHERE id = ?", (status, claim_id))
+    conn.commit()
+    conn.close()

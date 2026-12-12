@@ -11,6 +11,7 @@ from database import (
     get_farmer_claims,
     save_ai_result,
     save_weather_result,
+    save_report_status,
 )
 from duplicates import dhash
 from weather import check_weather
@@ -113,6 +114,9 @@ def new_claim_tab(user):
         user["id"], crop, damage, area, lat, lon, village.strip(), description,
         event_date.isoformat(),
     )
+
+    days_late = (date.today() - event_date).days
+    save_report_status(claim_id, "On time" if days_late <= 2 else "Late")
 
     folder = os.path.join(UPLOAD_DIR, f"claim_{claim_id}")
     os.makedirs(folder, exist_ok=True)

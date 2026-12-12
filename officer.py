@@ -64,6 +64,7 @@ def claims_table(claims):
             "Photos agree": "-" if agree is None else ("Yes" if agree else "No"),
             "Duplicate photos": len(dups),
             "Weather": c.get("weather_status") or "-",
+            "Reported": c.get("report_status") or "Not recorded",
             "Evidence score": result["score"] if result else None,
             "Trust level": result["level"] if result else "-",
             "AI check": ai_flag(c, photos),
@@ -136,6 +137,7 @@ def show_weather(claim):
     else:
         st.info(note or status)
     st.caption("Event date: " + (claim.get("event_date") or "-") + ". Weather data by Open-Meteo.com")
+    st.caption("Reported: " + (claim.get("report_status") or "Not recorded") + " (72-hour window, counted by day)")
 
 
 def claim_detail(claim, officer):
