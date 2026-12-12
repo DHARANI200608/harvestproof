@@ -22,20 +22,6 @@ HarvestProof helps farmers prove crop damage and helps officers verify it quickl
 6. **Evidence Confidence Score:** the checks are combined into one explainable score with a breakdown and a trust level (High, Medium, Low).
 7. **Officer dashboard:** claims are sorted so the doubtful ones come first. The officer sees photos, AI results, duplicate matches and the score, then approves, rejects or requests more photos. Every action is saved in an audit trail.
 
-## Project status
-
-| Module | Status |
-|---|---|
-| Role-based login (farmer, officer, insurer) | Done |
-| Farmer claim submission with 5 guided photos | Done |
-| AI damage assessment (per photo and per claim) | Done |
-| Duplicate photo detection | Done |
-| Evidence Confidence Score (version 2) | Done |
-| Officer dashboard (list, filters, detail, decisions, audit trail, map, analytics) | Done |
-| Weather cross-check (Open-Meteo) | Module tested, being connected to the claim flow |
-| Insurer dashboard (claim decision) | Planned |
-| Evidence report with QR code and verification page | Planned |
-| Automatic GPS capture, Tamil interface | Planned |
 
 ## Tech stack
 

@@ -1,4 +1,4 @@
-﻿import os
+import os
 from datetime import date, datetime
 
 import pandas as pd
@@ -32,6 +32,17 @@ CROPS = ["Paddy", "Banana", "Sugarcane", "Cotton", "Maize", "Other"]
 DAMAGE_TYPES = ["Flood", "Drought", "Pest"]
 
 
+def reporting_window(event_date):
+    """Days since the damage, and a message for the 72-hour reporting window."""
+    days = (date.today() - event_date).days
+    if days <= 0:
+        return "green", "Damage reported today. You are well inside the 72-hour window."
+    if days <= 2:
+        left = 3 - days
+        return "orange", f"{days} day(s) since the damage. About {left} day(s) left in the 72-hour window. Report now."
+    return "red", f"{days} days since the damage. The 72-hour window has passed, so this claim may be marked late."
+
+
 def new_claim_tab(user):
     st.subheader("Submit a new claim")
 
@@ -48,6 +59,14 @@ def new_claim_tab(user):
         event_date = st.date_input(
             "Date the damage happened", value=date.today(), max_value=date.today()
         )
+
+    colour, message = reporting_window(event_date)
+    if colour == "green":
+        st.success(message)
+    elif colour == "orange":
+        st.warning(message)
+    else:
+        st.error(message)
 
     description = st.text_area("What happened? (short note)")
 
