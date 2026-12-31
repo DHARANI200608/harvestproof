@@ -1,24 +1,53 @@
+# Virtual environments
 venv/
+.venv/
+
+# Python cache & manual local backup scripts
+__pycache__/
+*.py[cod]
+*$py.class
+*_backup*.py
+ui_backup/
+text_backup/
+
+# SQLite databases & backups (never commit live data)
+harvestproof.db
+harvestproof_backup*.db
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets & environment variables
+.env
+.env.*
+.streamlit/secrets.toml
+secrets.toml
+
+# Uploaded photos, datasets & generated evaluation/evidence artifacts
 uploads/
 dataset/
-*.db
-__pycache__/
-.env
-claims_db.py
-farmer_checks.py
-scoring.py
-duplicates.py
-weather.py
-ai_model.py
-severity.py
-seed_users.py
-test_clip.py
-collect_*.py
-clean_images.py
-backfill_hashes.py
-preview.jpg
-eval_paddy_results.csv
-dataset/eval/**/*.jpg
-dataset/eval/**/*.jpeg
-dataset/eval/**/*.png
-dataset/eval/**/*.webp
+eval_data/
+overlays/
+previews/
+*_overlay.png
+*_preview.png
+*_qr.png
+*.pdf
+*.csv
+eval_*.csv
+eval_*.json
+
+# Large model weights & local Hugging Face / PyTorch caches
+*.joblib
+*.pt
+*.pth
+*.bin
+*.safetensors
+.cache/
+hf_cache/
+huggingface/
+
+# Editor / OS files
+.vscode/
+.DS_Store
+Thumbs.db

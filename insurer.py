@@ -1,130 +1,268 @@
-import os
+"""Insurer decision desk: verified claims, locked decisions, escalation, and simulated payouts."""
 
 import pandas as pd
 import streamlit as st
 
 from claims_db import (
-    init_events,
-    get_all_claims,
-    get_photos,
-    get_events,
-    add_event,
-    update_status,
+    APPROVED_STATUSES,
+    INSURER_ACTIONS,
+    get_all_payouts,
+    get_claim_payout,
+    get_farmer_bank_profile,
+    get_insurer_claims,
+    initiate_simulated_payment,
+    mask_account_last4,
+    record_insurer_decision,
+    set_approved_payout_amount,
 )
-from duplicates import find_claim_duplicates
-from scoring import compute_score
-from officer import show_score, show_duplicates, show_weather
+from database import get_config_value
+from deadline import format_ist
+from evidence import generate_claim_pdf_bytes, verify_report
+from farmer_checks import render_full_claim_evidence
+from i18n import t
+from ui_theme import render_metric_row, render_simulated_payout_banner, section_header
 
-# the insurer sees claims verified by an officer, and claims an insurer already decided
-VISIBLE = ["Officer Verified", "Insurer Accepted", "Insurer Rejected", "Insurer Needs Info"]
-
-
-def decide(claim_id, insurer, status, action, note):
-    update_status(claim_id, status)
-    add_event(claim_id, insurer["name"], action, note)
-    st.session_state.flash = f"Claim #{claim_id} is now: {status}"
-    st.rerun()
-
-
-def claims_list(claims):
-    rows = []
-    for c in claims:
-        photos = get_photos(c["id"])
-        dups = find_claim_duplicates(c["id"])
-        result = compute_score(c, photos, len(dups), c.get("weather_status"))
-        rows.append({
-            "Claim ID": c["id"],
-            "Farmer": c["farmer_name"],
-            "Village": c["village"],
-            "Crop": c["crop"],
-            "Claimed": c["claimed_damage"],
-            "Evidence score": result["score"] if result else None,
-            "Trust level": result["level"] if result else "-",
-            "Duplicates": len(dups),
-            "Weather": c.get("weather_status") or "-",
-            "Status": c["status"],
-        })
-    return pd.DataFrame(rows)
+INSURER_FILTER_OPTIONS = [
+    "All",
+    "Officer Verified",
+    "FORWARDED TO INSURER",
+    "ESCALATED TO SENIOR",
+    "RETURNED FOR REVIEW",
+    "Insurer Accepted",
+    "Insurer Rejected",
+    "Insurer Need More Info",
+    "AMOUNT ENTERED",
+    "PAYMENT INITIATED",
+    "PAID",
+    "PAYMENT FAILED",
+    "CLOSED",
+    "APPEAL RECONSIDERED",
+]
 
 
-def claim_detail(claim, insurer):
-    st.subheader(f"Claim #{claim['id']}")
-    photos = get_photos(claim["id"])
-    dups = find_claim_duplicates(claim["id"])
+def render_insurer_portal(user: dict, section: str, lang: str = "en") -> None:
+    """Render the Insurer Decision Desk, Simulated Payout Tracker, Ledger, and Hash Check."""
+    section_header(t("insurer_title", lang), "Approve/reject verified claims, auto-escalate high values, and track simulated payouts.", "🏦")
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Farmer", claim["farmer_name"])
-    c2.metric("Village", claim["village"])
-    c3.metric("Crop", claim["crop"])
-    c4.metric("Area (acres)", claim["area_acres"])
+    all_claims = get_insurer_claims(status_filter="All")
+    overdue_cnt = sum(1 for c in all_claims if c.get("is_pending_overdue"))
+    locked_cnt = sum(1 for c in all_claims if int(c.get("final_decision_locked") or 0) == 1)
+    esc_cnt = sum(1 for c in all_claims if c["status"] == "ESCALATED TO SENIOR")
 
-    a1, a2, a3 = st.columns(3)
-    a1.metric("Claimed", claim["claimed_damage"])
-    a2.metric("AI detected", (claim["ai_damage"] or "-").capitalize())
-    a3.metric("Current status", claim["status"])
+    render_metric_row(
+        [
+            ("Visible Claims", str(len(all_claims)), "Verified / decided", "leaf"),
+            ("Locked Final", str(locked_cnt), "Immutable decisions", "gold"),
+            ("Escalated", str(esc_cnt), "At Senior Approver", "soil"),
+            ("Pending Too Long", str(overdue_cnt), "Past alert hours", "danger" if overdue_cnt else "leaf"),
+        ]
+    )
 
-    show_score(compute_score(claim, photos, len(dups), claim.get("weather_status")))
-    show_weather(claim)
-    show_duplicates(dups)
+    if section == "Verified Claims":
+        status_filter = st.selectbox("Filter by Status", options=INSURER_FILTER_OPTIONS)
+        claims = get_insurer_claims(status_filter=status_filter)
+        if not claims:
+            st.info(
+                "No Officer-Verified or insurer-decided claims match this filter yet. "
+                "Claims appear here only after an Agriculture Officer verifies them."
+            )
+            return
 
-    st.markdown("#### Photos")
-    if photos:
-        cols = st.columns(len(photos))
-        for col, p in zip(cols, photos):
-            if os.path.exists(p["file_path"]):
-                col.image(p["file_path"], caption=p["label"])
+        rows = [
+            {
+                "ID": c["id"],
+                "Farmer": c["farmer_name"],
+                "Village": c["village"],
+                "Crop": c["crop"],
+                "Score": int(c.get("evidence_score") or 0),
+                "Trust": f"{c['trust_band']} (capped)" if c.get("trust_band_capped") else c["trust_band"],
+                "Approved INR": float(c.get("approved_amount") or 0),
+                "Status": c["status"],
+                "Locked": "Yes" if int(c.get("final_decision_locked") or 0) == 1 else "No",
+                "Pending Flag": f"⏰ Pending too long ({c['hours_in_stage']}h)" if c.get("is_pending_overdue") else "OK",
+                "Submitted (IST)": format_ist(c["created_at"]),
+            }
+            for c in claims
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    st.markdown("#### Evidence trail")
-    trail = [{
-        "Time": claim["created_at"],
-        "By": claim["farmer_name"],
-        "Action": "Claim submitted",
-        "Note": "",
-    }]
-    for e in get_events(claim["id"]):
-        trail.append({
-            "Time": e["created_at"],
-            "By": e["actor"],
-            "Action": e["action"],
-            "Note": e["note"] or "",
-        })
-    st.dataframe(pd.DataFrame(trail), width="stretch", hide_index=True)
+        st.divider()
+        labels = {
+            c["id"]: f"#{c['id']} — {c['farmer_name']} | {c['village']} | {c['crop']} ({c['claimed_damage']}) | {c['status']}"
+            for c in claims
+        }
+        selected_id = st.selectbox("Select Verified Claim", options=list(labels.keys()), format_func=lambda cid: labels[cid])
+        selected_claim = next(c for c in claims if c["id"] == selected_id)
 
-    st.markdown("#### Insurer decision")
-    st.caption("This records a claim decision only. No payment is made in this system.")
-    if claim["status"] in ("Insurer Accepted", "Insurer Rejected"):
-        st.info("Final decision recorded: " + claim["status"] + ". It cannot be changed here.")
-        return
-    note = st.text_input("Note (optional)", key=f"inote_{claim['id']}")
-    b1, b2, b3 = st.columns(3)
-    if b1.button("Accept claim", key=f"iacc_{claim['id']}"):
-        decide(claim["id"], insurer, "Insurer Accepted", "Accepted by insurer", note)
-    if b2.button("Reject claim", key=f"irej_{claim['id']}"):
-        decide(claim["id"], insurer, "Insurer Rejected", "Rejected by insurer", note)
-    if b3.button("Need more info", key=f"iinfo_{claim['id']}"):
-        decide(claim["id"], insurer, "Insurer Needs Info", "More information requested by insurer", note)
+        render_full_claim_evidence(selected_claim, lang=lang, key_prefix="insurer")
 
+        st.divider()
+        section_header("Final Insurer Decision", "Decisions at or above escalation threshold route to Senior Approver automatically.", "⚖️")
+        threshold = get_config_value("escalation_amount_threshold", "50000")
+        st.caption(f"Current auto-escalation threshold: **INR {threshold}** (configured by Admin).")
 
-def show(user):
-    init_events()
+        if int(selected_claim.get("final_decision_locked") or 0) == 1:
+            st.success(f"Final decision recorded and locked: **{selected_claim['status']}**. Locked decisions cannot be edited.")
+        else:
+            approved_amt = st.number_input(
+                "Approved Compensation Amount (INR)",
+                min_value=0.0,
+                max_value=5000000.0,
+                value=float(selected_claim.get("approved_amount") or 15000.0),
+                step=1000.0,
+                key=f"ins_amt_{selected_id}",
+            )
+            note = st.text_area("Insurer Decision / Rejection Reason (mandatory when rejecting)", key=f"ins_note_{selected_id}")
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                if st.button("✅ Accept Claim", type="primary", use_container_width=True, key=f"ins_acc_{selected_id}"):
+                    ok, msg = record_insurer_decision(
+                        selected_id, user["name"], INSURER_ACTIONS["Accept Claim"], note, approved_amount=approved_amt, actor_user_id=user["id"]
+                    )
+                    st.success(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+            with c2:
+                if st.button("⚖️ Escalate to Senior", use_container_width=True, key=f"ins_esc_{selected_id}"):
+                    ok, msg = record_insurer_decision(
+                        selected_id, user["name"], "ESCALATED TO SENIOR", note, approved_amount=approved_amt, escalate=True, escalation_reason=note, actor_user_id=user["id"]
+                    )
+                    st.info(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+            with c3:
+                if st.button("❓ Need More Info", use_container_width=True, key=f"ins_info_{selected_id}"):
+                    ok, msg = record_insurer_decision(
+                        selected_id, user["name"], INSURER_ACTIONS["Need More Info"], note, actor_user_id=user["id"]
+                    )
+                    st.warning(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+            with c4:
+                if st.button("✖️ Reject Claim", use_container_width=True, key=f"ins_rej_{selected_id}"):
+                    ok, msg = record_insurer_decision(
+                        selected_id, user["name"], INSURER_ACTIONS["Reject Claim"], note, actor_user_id=user["id"]
+                    )
+                    st.error(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
 
-    if st.session_state.get("flash"):
-        st.success(st.session_state.pop("flash"))
+    elif section == "Simulated Payouts":
+        section_header("Simulated Payout Desk", "Enter amount, initiate payment, or simulate a failure for retry testing.", "💰")
+        render_simulated_payout_banner()
 
-    claims = [c for c in get_all_claims() if c["status"] in VISIBLE]
-    if len(claims) == 0:
-        st.info("No claims are waiting for the insurer yet. Claims appear here after an officer verifies them.")
-        return
+        approved_claims = [c for c in all_claims if c["status"] in APPROVED_STATUSES]
+        if not approved_claims:
+            st.info("No approved claims available for payout yet.")
+        else:
+            cid = st.selectbox(
+                "Select Approved Claim for Payout",
+                options=[c["id"] for c in approved_claims],
+                format_func=lambda x: next(
+                    f"#{c['id']} — {c['farmer_name']} ({c['status']}, INR {float(c.get('approved_amount') or 0):,.0f})"
+                    for c in approved_claims if c["id"] == x
+                ),
+            )
+            claim = next(c for c in approved_claims if c["id"] == cid)
+            bank = get_farmer_bank_profile(int(claim["farmer_id"]))
+            if bank:
+                st.success(f"Farmer masked bank: **{bank['bank_name']}** | `{bank['ifsc']}` | `{mask_account_last4(bank['last_four_digits'])}`")
+            else:
+                st.warning("Farmer has NOT saved masked bank details yet. Payment cannot be initiated until they do.")
 
-    df = claims_list(claims)
-    st.caption("Only claims verified by an officer are shown. Lowest evidence score first.")
-    view = df.assign(_missing=df["Evidence score"].isna())
-    view = view.sort_values(
-        ["_missing", "Evidence score", "Claim ID"], ascending=[True, True, False]
-    ).drop(columns="_missing")
-    st.dataframe(view, width="stretch", hide_index=True)
+            payout = get_claim_payout(cid)
+            amt_default = float((payout or {}).get("approved_amount") or claim.get("approved_amount") or 15000.0)
+            amt = st.number_input("Approved Payout Amount (INR)", min_value=1.0, max_value=5000000.0, value=max(1.0, amt_default), step=500.0)
 
-    ids = [int(i) for i in view["Claim ID"]]
-    chosen = st.selectbox("Open a claim", ids, format_func=lambda i: f"Claim #{i}")
-    claim = next(c for c in claims if c["id"] == chosen)
-    claim_detail(claim, user)
+            b1, b2, b3 = st.columns(3)
+            with b1:
+                if st.button("1. Save Approved Amount", use_container_width=True):
+                    ok, msg = set_approved_payout_amount(cid, user["name"], amt, actor_user_id=user["id"])
+                    st.success(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+            with b2:
+                if st.button("2. Initiate & Mark PAID (Sim)", type="primary", use_container_width=True):
+                    ok, msg = initiate_simulated_payment(cid, user["name"], simulate_failure=False, actor_user_id=user["id"])
+                    st.success(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+            fail_reason = st.text_input("Failure reason (if simulating failure)", value="IFSC / bank detail mismatch (simulated)")
+            with b3:
+                if st.button("Simulate Payment FAILED", use_container_width=True):
+                    ok, msg = initiate_simulated_payment(cid, user["name"], simulate_failure=True, failure_reason=fail_reason, actor_user_id=user["id"])
+                    st.warning(msg) if ok else st.error(msg)
+                    if ok:
+                        st.rerun()
+
+        st.divider()
+        st.markdown("#### All Simulated Payout Records")
+        payouts = get_all_payouts()
+        if payouts:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Claim ID": p["claim_id"],
+                            "Farmer": p["farmer_name"],
+                            "Amount INR": p["approved_amount"],
+                            "Status": p["status"],
+                            "Masked Bank": mask_account_last4(p.get("last_four_digits") or ""),
+                            "Txn Ref": p.get("transaction_ref") or "—",
+                            "Paid At (IST)": format_ist(p.get("simulated_paid_at")) if p.get("simulated_paid_at") else "—",
+                        }
+                        for p in payouts
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("No payout records created yet.")
+
+    elif section == "Decision Ledger":
+        section_header("Locked Decision Ledger", icon="📒")
+        decided = [c for c in all_claims if int(c.get("final_decision_locked") or 0) == 1]
+        if not decided:
+            st.info("No locked insurer decisions recorded yet.")
+            return
+        ledger = [
+            {
+                "Claim ID": c["id"],
+                "Farmer": c["farmer_name"],
+                "Village": c["village"],
+                "Crop": c["crop"],
+                "Damage": c["claimed_damage"],
+                "Approved INR": float(c.get("approved_amount") or 0),
+                "Score": int(c.get("evidence_score") or 0),
+                "Final Decision": c["status"],
+                "Submitted (IST)": format_ist(c["created_at"]),
+            }
+            for c in decided
+        ]
+        st.dataframe(pd.DataFrame(ledger), use_container_width=True, hide_index=True)
+
+    else:
+        section_header("Tamper-Evident SHA-256 Report Hash Check", icon="🔐")
+        if not all_claims:
+            st.info("No Officer-Verified claims available to verify yet.")
+            return
+        cid = st.selectbox("Select Claim ID", options=[c["id"] for c in all_claims])
+        res = verify_report(cid)
+        if res["status"] == "Genuine":
+            st.success(f"Report #{cid}: **Genuine** (`{res['stored_hash']}`)")
+        elif res["status"] == "Changed":
+            st.error(f"Report #{cid}: **Changed** — stored `{res['stored_hash']}` vs recomputed `{res['recomputed_hash']}`")
+        else:
+            st.warning(f"Report #{cid}: **Not found**")
+        st.caption(f"Issued by: {res['issued_by']} at {format_ist(res['issued_at'])}")
+        st.caption(res["limit_note"])
+        pdf_bytes = generate_claim_pdf_bytes(cid)
+        if pdf_bytes:
+            st.download_button(
+                f"⬇️ Download Report PDF (Claim #{cid})",
+                data=pdf_bytes,
+                file_name=f"harvestproof_claim_{cid}_report.pdf",
+                mime="application/pdf",
+                type="primary",
+            )

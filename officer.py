@@ -1,303 +1,355 @@
-import os
-from collections import Counter
+"""Officer verification dashboard: duplicate-first triage, pending flags, AI override, map, analytics, eval."""
 
 import pandas as pd
 import streamlit as st
 
+from alerts import CLUSTER_WINDOW_DAYS, VILLAGE_CLUSTER_THRESHOLD, get_village_cluster_alerts
 from claims_db import (
-    init_events,
-    get_all_claims,
-    get_photos,
-    get_events,
-    add_event,
-    update_status,
+    OFFICER_ACTIONS,
+    get_distinct_villages,
+    get_officer_claims,
+    record_ai_override,
+    record_officer_decision,
+    start_officer_review,
 )
-from duplicates import find_claim_duplicates
-from scoring import compute_score
+from database import add_audit_log, add_claim_event, get_claim_events
+from deadline import format_ist, utc_now_iso
+from eval_page import render_eval_50_page
+from farmer_checks import render_full_claim_evidence
+from i18n import t
+from ui_theme import render_metric_row, section_header
 
-FLAG_ORDER = {
-    "Mismatch": 0,
-    "Photos disagree": 1,
-    "Low confidence": 2,
-    "Pending AI": 3,
-    "Consistent": 4,
+STATUS_OPTIONS = [
+    "All",
+    "Submitted",
+    "AI Checked",
+    "OFFICER REVIEW",
+    "More Photos Requested",
+    "NEEDS MORE EVIDENCE",
+    "Officer Verified",
+    "FORWARDED TO INSURER",
+    "Officer Rejected",
+    "ESCALATED TO SENIOR",
+    "Insurer Accepted",
+    "Insurer Rejected",
+    "Insurer Need More Info",
+    "AMOUNT ENTERED",
+    "PAYMENT INITIATED",
+    "PAID",
+    "PAYMENT FAILED",
+    "CLOSED",
+    "APPEAL REQUESTED",
+]
+
+OVERRIDE_LABELS = ("healthy", "flood", "drought", "pest", "inconclusive")
+
+
+@st.fragment(run_every=30)
+def _render_live_cluster_and_queue(village_filter: str, status_filter: str, trust_filter: str) -> list[dict]:
+    """Auto-refreshing (30s) cluster alert banner and triage claims table with Pending Too Long flags."""
+    clusters = get_village_cluster_alerts()
+    if clusters:
+        cluster_names = ", ".join(f"{c['village']} ({c['claim_count']} claims)" for c in clusters)
+        st.error(
+            f"🚨 **Village Cluster Alert:** {cluster_names} reached >= {VILLAGE_CLUSTER_THRESHOLD} "
+            f"claims within {CLUSTER_WINDOW_DAYS} days — possible localized disaster area."
+        )
+
+    claims = get_officer_claims(
+        village_filter=village_filter,
+        status_filter=status_filter,
+        trust_filter=trust_filter,
+    )
+    overdue_cnt = sum(1 for c in claims if c.get("is_pending_overdue"))
+    dup_cnt = sum(1 for c in claims if int(c.get("duplicate_count") or 0) > 0)
+    render_metric_row(
+        [
+            ("Queue Claims", str(len(claims)), "Filtered view", "leaf"),
+            ("Duplicate Flagged", str(dup_cnt), "Sorted to top", "gold"),
+            ("Pending Too Long", str(overdue_cnt), "Past alert hours", "danger" if overdue_cnt else "leaf"),
+        ]
+    )
+
+    st.caption("Triage order: Duplicate-flagged claims first, then lowest Evidence Confidence Score (auto-refreshes every 30s).")
+    if not claims:
+        st.info("No claims match the selected filters.")
+        return []
+
+    table_rows = [
+        {
+            "ID": c["id"],
+            "Farmer": c["farmer_name"],
+            "Village": c["village"],
+            "Crop": c["crop"],
+            "Claimed": c["claimed_damage"],
+            "AI": c.get("ai_damage") or "N/A",
+            "Override": c.get("ai_override_label") or "",
+            "Dups": int(c.get("duplicate_count") or 0),
+            "Score": int(c.get("evidence_score") or 0),
+            "Trust": f"{c['trust_band']} (capped)" if c.get("trust_band_capped") else c["trust_band"],
+            "Healthy %": round(max(0.0, 100.0 - float(c.get("affected_percent") or 0.0)), 1),
+            "Weather": c.get("weather_status") or "N/A",
+            "Status": c["status"],
+            "Pending Flag": f"⏰ Pending too long ({c['hours_in_stage']}h)" if c.get("is_pending_overdue") else "OK",
+            "Submitted (IST)": format_ist(c["created_at"]),
+        }
+        for c in claims
+    ]
+    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+    return claims
+
+
+WEATHER_FLAG_SHORT = {
+    "FIELD_VISIT": "Field visit needed",
+    "ASK_FARMER": "Asked farmer to explain",
+    "VERIFIED": "Verified, weather explained",
 }
 
 
-def photos_agree(photos):
-    """True if all photos got the same AI label, False if not, None if no per-photo results."""
-    labels = [p["ai_label"] for p in photos if p.get("ai_label")]
-    if len(labels) == 0:
-        return None
-    return len(set(labels)) == 1
-
-
-def ai_flag(claim, photos):
-    """Simple checks: does the AI agree with the claim, and do the photos agree with each other?"""
-    if not claim.get("ai_damage"):
-        return "Pending AI"
-    if claim["claimed_damage"].lower() != claim["ai_damage"]:
-        return "Mismatch"
-    if photos_agree(photos) is False:
-        return "Photos disagree"
-    confidence = claim.get("ai_confidence") or 0
-    if confidence < 0.5:
-        return "Low confidence"
-    return "Consistent"
-
-
-def claims_table(claims):
-    rows = []
-    for c in claims:
-        photos = get_photos(c["id"])
-        agree = photos_agree(photos)
-        dups = find_claim_duplicates(c["id"])
-        conf = c.get("ai_confidence")
-        result = compute_score(c, photos, len(dups), c.get("weather_status"))
-        rows.append({
-            "Claim ID": c["id"],
-            "Farmer": c["farmer_name"],
-            "Village": c["village"],
-            "Claimed": c["claimed_damage"],
-            "AI detected": c["ai_damage"] or "-",
-            "AI confidence %": round(conf * 100) if conf else None,
-            "Photos agree": "-" if agree is None else ("Yes" if agree else "No"),
-            "Duplicate photos": len(dups),
-            "Weather": c.get("weather_status") or "-",
-            "Reported": c.get("report_status") or "Not recorded",
-            "Evidence score": result["score"] if result else None,
-            "Trust level": result["level"] if result else "-",
-            "AI check": ai_flag(c, photos),
-            "Status": c["status"],
-            "Submitted on": c["created_at"],
-        })
-    return pd.DataFrame(rows)
-
-
-def decide(claim_id, officer, status, action, note):
-    update_status(claim_id, status)
-    add_event(claim_id, officer["name"], action, note)
-    st.session_state.flash = f"Claim #{claim_id} is now: {status}"
-    st.rerun()
-
-
-def show_score(result):
-    st.markdown("#### Evidence Confidence Score")
-    if result is None:
-        st.info("No score yet. This claim has no per-photo AI results.")
-        return
-
-    s1, s2 = st.columns(2)
-    s1.metric("Score (0 to 100)", result["score"])
-    s2.metric("Trust level", result["level"])
-    st.progress(result["score"] / 100)
-
-    rows = []
-    for name, got, maximum in result["parts"]:
-        rows.append({
-            "Check": name,
-            "Points": got,
-            "Out of": "-" if maximum is None else str(maximum),
-        })
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    st.caption("Score version 3 uses the AI checks, a duplicate photo penalty and a weather mismatch penalty. Nearby-claim checks will be added.")
-
-
-def show_duplicates(dups):
-    st.markdown("#### Duplicate photo check")
-    if not dups:
-        st.success("No photo in this claim matches a photo from another claim.")
-        return
-
-    st.error(f"{len(dups)} photo(s) in this claim match photos from other claims.")
-    rows = []
-    for d in dups:
-        rows.append({
-            "Photo in this claim": d["photo"],
-            "Matches claim": d["other_claim"],
-            "Matching photo": d["other_photo"],
-            "Other farmer": d["other_farmer"],
-            "Difference (0 = identical)": d["distance"],
-        })
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    st.caption("A match can also be an honest resubmission by the same farmer. The officer decides.")
-
-
-def show_weather(claim):
-    st.markdown("#### Weather check")
-    status = claim.get("weather_status")
-    note = claim.get("weather_note")
-    if not status:
-        st.info("No weather check was saved for this claim.")
-        return
-    if status == "Supports":
-        st.success(note or status)
-    elif status == "Contradicts":
-        st.warning((note or "") + " Check this claim carefully.")
+def _get_weather_flag_copy(claimed_damage: str) -> tuple[str, str, dict[str, str]]:
+    """Return damage-appropriate subtitle, warning, and action options for a Contradicted weather flag."""
+    dmg = (claimed_damage or "").strip().lower()
+    if dmg == "drought":
+        subtitle = (
+            "30-day rainfall at the claim location looks higher than the drought threshold. "
+            "This does NOT reject the claim."
+        )
+        warning = (
+            "Drought damage can still happen when earlier dry spells stressed the crop, rain fell after the damage, "
+            "irrigation failed, or gridded weather data differs from local field conditions "
+            "(or the claim coordinates may be wrong). Choose what you did and record the reason."
+        )
+        verified_label = "Verified: weather explained (earlier dry spell / irrigation loss / post-damage rain / other)"
+    elif dmg == "flood":
+        subtitle = (
+            "7-day rainfall at the claim location looks low for this damage type. "
+            "This does NOT reject the claim."
+        )
+        warning = (
+            "Flood can also come from dam release or river overflow with little local rain, "
+            "and the claim coordinates may be wrong. Choose what you did and record the reason."
+        )
+        verified_label = "Verified: weather explained (dam release / river overflow / other)"
     else:
-        st.info(note or status)
-    st.caption("Event date: " + (claim.get("event_date") or "-") + ". Weather data by Open-Meteo.com")
-    st.caption("Reported: " + (claim.get("report_status") or "Not recorded") + " (72-hour window, counted by day)")
+        subtitle = (
+            "Rainfall data at the claim location disagrees with this damage type. "
+            "This does NOT reject the claim."
+        )
+        warning = (
+            "Gridded weather data can disagree with local field conditions, and the claim coordinates may be wrong. "
+            "Choose what you did and record the reason."
+        )
+        verified_label = "Verified: weather explained (local condition / coordinate issue / other)"
+
+    options = {
+        "Field visit needed": "FIELD_VISIT",
+        "Ask farmer to explain (sends the claim back as Needs More Evidence)": "ASK_FARMER",
+        verified_label: "VERIFIED",
+    }
+    return subtitle, warning, options
 
 
-def claim_detail(claim, officer):
-    st.subheader(f"Claim #{claim['id']} details")
-    photos = get_photos(claim["id"])
-    dups = find_claim_duplicates(claim["id"])
+def _render_weather_flag_box(claim: dict, user: dict) -> None:
+    """Weather mismatch never auto-rejects a claim. The officer records what they did and why."""
+    if (claim.get("weather_status") or "") != "Contradicted":
+        return
+    cid = int(claim["id"])
+    subtitle, warning_text, options = _get_weather_flag_copy(claim.get("claimed_damage") or "")
+    section_header("Weather Flag - Officer Review", subtitle, "\u26a0\ufe0f")
+    weather_note = (claim.get("weather_note") or "").strip()
+    if weather_note:
+        warning_text = f"**Recorded check:** {weather_note}\n\n{warning_text}"
+    st.warning(warning_text)
+    past = [e for e in get_claim_events(cid) if str(e.get("action", "")).startswith("Weather flag")]
+    for ev in past:
+        st.info(f"{format_ist(ev['created_at'])} | {ev['actor']} | {ev['action']}: {ev.get('note') or ''}")
+    if int(claim.get("final_decision_locked") or 0) == 1:
+        return
+    choice = st.radio("Weather flag action", options=list(options.keys()), key=f"wf_choice_{cid}")
+    reason = st.text_input("Reason / what you found (mandatory)", key=f"wf_reason_{cid}")
+    if st.button("Save weather flag review", key=f"wf_btn_{cid}"):
+        if not reason.strip():
+            st.error("Please enter a reason.")
+            return
+        code = options[choice]
+        if code == "ASK_FARMER":
+            ok, msg = record_officer_decision(
+                cid,
+                user["name"],
+                "NEEDS MORE EVIDENCE",
+                f"Weather flag: {reason.strip()}",
+                claim.get("officer_observations") or "",
+                actor_user_id=user["id"],
+            )
+            if not ok:
+                st.error(msg)
+                return
+        add_claim_event(
+            cid,
+            f"Officer: {user['name']}",
+            f"Weather flag - {WEATHER_FLAG_SHORT[code]}",
+            reason.strip(),
+            utc_now_iso(),
+        )
+        add_audit_log(
+            user["name"],
+            user["role"],
+            "WEATHER_FLAG_REVIEWED",
+            "claims",
+            cid,
+            f"{WEATHER_FLAG_SHORT[code]}: {reason.strip()}",
+        )
+        st.success("Weather flag review saved.")
+        st.rerun()
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Farmer", claim["farmer_name"])
-    col2.metric("Village", claim["village"])
-    col3.metric("Crop", claim["crop"])
-    col4.metric("Area (acres)", claim["area_acres"])
-    st.markdown("**Farmer's note:** " + (claim["description"] or "-"))
 
-    show_score(compute_score(claim, photos, len(dups), claim.get("weather_status")))
-    show_weather(claim)
-    show_duplicates(dups)
+def render_officer_portal(user: dict, section: str, lang: str = "en") -> None:
+    """Render Officer Verification Console across Queue, Map & Clusters, Analytics, and 50-Claim Eval."""
+    section_header(t("officer_title", lang), "Inspect evidence, request more photos, override AI with reason, or forward to insurer.", "🔍")
 
-    st.markdown("#### AI check")
-    conf = claim.get("ai_confidence")
-    severity = claim.get("severity")
-    a1, a2, a3, a4 = st.columns(4)
-    a1.metric("Claimed", claim["claimed_damage"])
-    a2.metric("AI detected", (claim["ai_damage"] or "-").capitalize())
-    a3.metric("Confidence", f"{conf * 100:.0f}%" if conf else "-")
-    a4.metric("Non-green area", f"{severity:.0f}%" if severity is not None else "-")
+    if section == "Verification Queue":
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            villages = ["All"] + get_distinct_villages()
+            village_filter = st.selectbox("Filter by Village", options=villages)
+        with f2:
+            status_filter = st.selectbox("Filter by Status", options=STATUS_OPTIONS)
+        with f3:
+            trust_filter = st.selectbox("Filter by Trust Level", options=["All", "Low", "Medium", "High"])
 
-    flag = ai_flag(claim, photos)
-    if flag == "Mismatch":
-        st.warning("The AI detected a different damage type from the claim. Check the photos carefully.")
-    elif flag == "Photos disagree":
-        st.warning("The photos in this claim do not agree with each other. Check them carefully.")
-    elif flag == "Low confidence":
-        st.info("The AI agrees with the claim, but with low confidence.")
-    elif flag == "Pending AI":
-        st.info("The AI check has not run for this claim.")
+        claims = _render_live_cluster_and_queue(village_filter, status_filter, trust_filter)
+        if not claims:
+            return
+
+        st.divider()
+        claim_labels = {
+            c["id"]: (
+                f"#{c['id']} — {c['farmer_name']} | {c['village']} | {c['crop']} ({c['claimed_damage']}) "
+                f"| {c['status']} | Score {c.get('evidence_score') or 0}/100"
+            )
+            for c in claims
+        }
+        selected_id = st.selectbox(
+            "Select Claim to Inspect & Verify",
+            options=list(claim_labels.keys()),
+            format_func=lambda cid: claim_labels[cid],
+        )
+        selected_claim = next(c for c in claims if c["id"] == selected_id)
+
+        st.write(
+            f"**Farmer:** {selected_claim['farmer_name']} ({selected_claim['farmer_phone']}) | "
+            f"**Area:** {selected_claim.get('area_acres') or 0:.2f} acres | "
+            f"**Coords:** {selected_claim.get('latitude')}, {selected_claim.get('longitude')} | "
+            f"**Damage Date:** {selected_claim.get('event_date')}"
+        )
+        if selected_claim.get("description"):
+            st.info(f"**Farmer Note:** {selected_claim['description']}")
+
+        render_full_claim_evidence(selected_claim, lang=lang, key_prefix="officer")
+        _render_weather_flag_box(selected_claim, user)
+
+        st.divider()
+        # Officer AI Override (original AI prediction ALWAYS stays visible!)
+        with st.expander("✍️ Override AI Label (with mandatory reason — original AI result stays preserved)"):
+            cur_ai = selected_claim.get("ai_damage") or "Unavailable"
+            st.caption(f"Original CLIP AI result: **{cur_ai}** ({float(selected_claim.get('ai_confidence') or 0):.0%})")
+            ov_label = st.selectbox("Corrected Label", options=OVERRIDE_LABELS, key=f"ov_lbl_{selected_id}")
+            ov_reason = st.text_input("Reason for AI override (mandatory)", key=f"ov_rsn_{selected_id}")
+            if st.button("Save AI Override", key=f"ov_btn_{selected_id}"):
+                ok, msg = record_ai_override(selected_id, user["name"], user["role"], ov_label, ov_reason, actor_user_id=user["id"])
+                st.success(msg) if ok else st.error(msg)
+                if ok:
+                    st.rerun()
+
+        st.divider()
+        section_header("Officer Verification Decision", "Every stage change is logged to stage_history, claim_events, and audit_log.", "📝")
+        if int(selected_claim.get("final_decision_locked") or 0) == 1:
+            st.warning("This claim already has a locked final Insurer decision and cannot be modified.")
+            return
+
+        observations = st.text_area(
+            "Officer Observations",
+            value=selected_claim.get("officer_observations") or "",
+            key=f"officer_obs_{selected_id}",
+        )
+        reason_note = st.text_area(
+            "Decision / Request Reason (mandatory for 'Request More Evidence')",
+            key=f"officer_note_{selected_id}",
+        )
+
+        b0, b1, b2, b3 = st.columns(4)
+        with b0:
+            if st.button("Start Officer Review", use_container_width=True, key=f"off_start_{selected_id}"):
+                ok, msg = start_officer_review(selected_id, user["name"], actor_user_id=user["id"])
+                st.info(msg) if ok else st.error(msg)
+                if ok:
+                    st.rerun()
+        with b1:
+            if st.button("Forward to Insurer", type="primary", use_container_width=True, key=f"off_app_{selected_id}"):
+                ok, msg = record_officer_decision(
+                    selected_id, user["name"], OFFICER_ACTIONS["Approve (Officer Verified)"], reason_note, observations, actor_user_id=user["id"]
+                )
+                st.success(msg) if ok else st.error(msg)
+                if ok:
+                    st.rerun()
+        with b2:
+            if st.button("Request More Evidence", use_container_width=True, key=f"off_req_{selected_id}"):
+                ok, msg = record_officer_decision(
+                    selected_id, user["name"], "NEEDS MORE EVIDENCE", reason_note, observations, actor_user_id=user["id"]
+                )
+                st.warning(msg) if ok else st.error(msg)
+                if ok:
+                    st.rerun()
+        with b3:
+            if st.button("Reject Claim", use_container_width=True, key=f"off_rej_{selected_id}"):
+                ok, msg = record_officer_decision(
+                    selected_id, user["name"], OFFICER_ACTIONS["Reject"], reason_note, observations, actor_user_id=user["id"]
+                )
+                st.error(msg) if ok else st.error(msg)
+                if ok:
+                    st.rerun()
+
+    elif section == "Field Map & Clusters":
+        section_header("Field Locations & Village Cluster Alerts", icon="🗺️")
+        clusters = get_village_cluster_alerts()
+        if clusters:
+            st.error("Potential Disaster Area Clusters (>= 3 claims in 3 days):")
+            st.dataframe(pd.DataFrame(clusters), use_container_width=True, hide_index=True)
+        else:
+            st.info("No village claim clusters currently exceed the 3-day threshold.")
+
+        all_claims = get_officer_claims()
+        map_points = [
+            {"lat": float(c["latitude"]), "lon": float(c["longitude"])}
+            for c in all_claims
+            if c.get("latitude") is not None and c.get("longitude") is not None
+        ]
+        if map_points:
+            st.map(pd.DataFrame(map_points))
+        else:
+            st.info("No claim coordinates available to plot yet.")
+
+    elif section == "Analytics":
+        section_header("Claim Analytics (Live Database Counts)", icon="📊")
+        all_claims = get_officer_claims()
+        if not all_claims:
+            st.info("No claims in the database yet.")
+            return
+        df = pd.DataFrame(all_claims)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Claims by Status**")
+            st.bar_chart(df["status"].value_counts())
+        with c2:
+            st.markdown("**Claims by Trust Band**")
+            st.bar_chart(df["trust_band"].value_counts())
+        c3, c4 = st.columns(2)
+        with c3:
+            st.markdown("**Claims by Claimed Damage Type**")
+            st.bar_chart(df["claimed_damage"].value_counts())
+        with c4:
+            st.markdown("**Claims by Weather Check**")
+            st.bar_chart(df["weather_status"].fillna("Unavailable").value_counts())
+
     else:
-        st.success("The AI agrees with the claim and the photos agree with each other.")
-
-    st.markdown("#### Photos and AI result per photo")
-    if photos_agree(photos) is False:
-        counts = Counter(p["ai_label"] for p in photos if p.get("ai_label"))
-        summary = ", ".join(f"{name}: {n}" for name, n in counts.most_common())
-        st.caption("AI result across photos: " + summary)
-
-    if photos:
-        cols = st.columns(len(photos))
-        for col, p in zip(cols, photos):
-            if os.path.exists(p["file_path"]):
-                if p.get("ai_label"):
-                    pct = round((p.get("ai_confidence") or 0) * 100)
-                    caption = f"{p['label']}  \nAI: {p['ai_label']} ({pct}%)"
-                else:
-                    caption = f"{p['label']}  \nAI: not checked"
-                col.image(p["file_path"], caption=caption)
-            else:
-                col.write("Photo file missing")
-
-    st.markdown("#### Evidence trail")
-    trail = [{
-        "Time": claim["created_at"],
-        "By": claim["farmer_name"],
-        "Action": "Claim submitted",
-        "Note": "",
-    }]
-    for e in get_events(claim["id"]):
-        trail.append({
-            "Time": e["created_at"],
-            "By": e["actor"],
-            "Action": e["action"],
-            "Note": e["note"] or "",
-        })
-    st.dataframe(pd.DataFrame(trail), width="stretch", hide_index=True)
-
-    st.markdown("#### Officer decision")
-    note = st.text_input("Note (optional)", key=f"note_{claim['id']}")
-    b1, b2, b3 = st.columns(3)
-    if b1.button("Approve (verified)", key=f"approve_{claim['id']}"):
-        decide(claim["id"], officer, "Officer Verified", "Verified by officer", note)
-    if b2.button("Reject", key=f"reject_{claim['id']}"):
-        decide(claim["id"], officer, "Rejected", "Rejected by officer", note)
-    if b3.button("Request more photos", key=f"more_{claim['id']}"):
-        decide(claim["id"], officer, "More Info Needed", "More photos requested", note)
-
-
-def claims_tab(claims, officer):
-    df = claims_table(claims)
-
-    f1, f2, f3 = st.columns(3)
-    village_pick = f1.multiselect("Village", sorted(df["Village"].dropna().unique()))
-    status_pick = f2.multiselect("Status", sorted(df["Status"].unique()))
-    level_pick = f3.multiselect("Trust level", sorted(df["Trust level"].unique()))
-
-    view = df
-    if village_pick:
-        view = view[view["Village"].isin(village_pick)]
-    if status_pick:
-        view = view[view["Status"].isin(status_pick)]
-    if level_pick:
-        view = view[view["Trust level"].isin(level_pick)]
-
-    # claims with duplicate photos first, then lowest evidence score, claims without a score last
-    view = view.assign(
-        _has_dup=view["Duplicate photos"] > 0,
-        _missing=view["Evidence score"].isna(),
-    )
-    view = view.sort_values(
-        ["_has_dup", "_missing", "Evidence score", "Claim ID"],
-        ascending=[False, True, True, False],
-    )
-    view = view.drop(columns=["_has_dup", "_missing"])
-
-    st.caption("Claims with duplicate photos come first, then the lowest evidence score.")
-    st.dataframe(view, width="stretch", hide_index=True)
-
-    ids = [int(i) for i in view["Claim ID"]]
-    if len(ids) == 0:
-        st.info("No claims match the filters.")
-        return
-
-    chosen = st.selectbox("Open a claim", ids, format_func=lambda i: f"Claim #{i}")
-    claim = next(c for c in claims if c["id"] == chosen)
-    claim_detail(claim, officer)
-
-
-def map_tab(claims):
-    points = pd.DataFrame(claims)[["latitude", "longitude"]].dropna()
-    st.map(points)
-    st.caption("Each dot is one claim. Test claims share one default location for now.")
-
-
-def analytics_tab(claims):
-    df = claims_table(claims)
-    c1, c2 = st.columns(2)
-    c1.markdown("**Claims by AI-detected type**")
-    c1.bar_chart(df["AI detected"].value_counts())
-    c2.markdown("**Claims by trust level**")
-    c2.bar_chart(df["Trust level"].value_counts())
-    st.markdown("**Claims by status**")
-    st.bar_chart(df["Status"].value_counts())
-    st.markdown("**Claims by village**")
-    st.bar_chart(df["Village"].value_counts())
-
-
-def show(user):
-    init_events()
-    st.title("Officer Dashboard")
-
-    if st.session_state.get("flash"):
-        st.success(st.session_state.pop("flash"))
-
-    claims = get_all_claims()
-    if len(claims) == 0:
-        st.info("No claims yet.")
-        return
-
-    tab1, tab2, tab3 = st.tabs(["Claims", "Map", "Analytics"])
-    with tab1:
-        claims_tab(claims, user)
-    with tab2:
-        map_tab(claims)
-    with tab3:
-        analytics_tab(claims)
+        render_eval_50_page()
