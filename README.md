@@ -101,13 +101,6 @@ On first start with an empty database, `app.py` automatically creates all tables
 
 ---
 
-## Limitations
-
-- **Simulated payouts:** No real bank or DBT transfer occurs.
-- **Signals, not proof:** CLIP, HSV region share, and gridded weather data can disagree with real field conditions.
-- **Small evaluation sets:** Duplicate metrics (`n=20` held-out, `n=18` stress test) come from our own scripted edits on 25 genuine photos.
-- **Advisory & crop scope:** TNAU entries are from 2011 Thanjavur/Thiruvarur paddy plans only (confirm locally).
-
 ---
 
 ## Live Demo & Deployment
